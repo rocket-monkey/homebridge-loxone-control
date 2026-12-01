@@ -321,6 +321,35 @@ export class LoxoneWebinterface {
     await this.page?.setRequestInterception(true);
     this.page?.on("request", async (request) => {
       const url = request.url();
+      // Since Miniserver 17.3 the web app is split differently: the Control /
+      // StatesSrc base classes (where our hooks go) moved out of
+      // scripts/legacy/comps.js into shared-app.js. comps.js is now only the
+      // per-control-type module map and must pass through untouched. The
+      // patched bundle is generated with scripts/patch-loxone-app.mjs.
+      if (url.includes("shared-app.js?v=17.3")) {
+        try {
+          const patchedApp = await readFile(
+            resolve(__dirname, "scripts/shared-app.js-v17.3.2.js"),
+            "utf-8",
+          );
+          await request.respond({
+            status: 200,
+            contentType: "text/javascript",
+            body: patchedApp,
+          });
+          this.platform.logger.info(
+            `✅ Patched shared-app.js served for Loxone v17.3 (${patchedApp.length} bytes)`,
+          );
+        } catch (error: any) {
+          this.platform.logger.error(`❌ Error serving patched shared-app.js: ${error.message}`);
+          request.continue();
+        }
+        return;
+      }
+      if (url.includes("comps.js?v=17.3")) {
+        request.continue();
+        return;
+      }
       if (url.includes("comps.js")) {
         if (DEBUG_MODE) {
           this.platform.logger.info(`🔍 Intercepting comps.js request: ${request.url()}`);
