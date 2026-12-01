@@ -97,10 +97,12 @@ export class PlatformLightAccessory extends AccessoryBase {
       `💡 Control brightness "${name}" from ${this.states.Brightness}% to ${value}%`,
     );
     const isRealChange = this.states.Brightness !== value;
-    await sendCommandSafe(this.platform, this.identifier, [
-      `${value}`,
-      "override",
-    ]);
+    // Plain value, no "override" command type. Up to Miniserver 17.1 the web
+    // app accepted `_sendCommand(value, "override")`; on 17.3.2 that variant
+    // is silently dropped from our backgrounded page (no error, no state
+    // echo — the dimmer just stays where it is), while the plain value is
+    // applied at once. Verified live 2026-12-01 in both connector modes.
+    await sendCommandSafe(this.platform, this.identifier, [`${value}`]);
     if (isRealChange) {
       this.expectEcho();
     }
