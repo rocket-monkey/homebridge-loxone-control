@@ -153,9 +153,30 @@ export class BlindsController {
       const moveStartTime = Date.now();
       const MOVE_GRACE_PERIOD = 2000;
 
+      // Mechanical limits (0% / 100%): the Miniserver stops the motor itself.
+      // Declaring "reached" inside the tolerance band made the follow-up
+      // defensive stop land while the blind was still travelling, leaving it
+      // at 1-3% instead of fully up (seen 2026-12-01 in web and app mode).
+      // So at a limit only the exact position or a reported stop counts.
+      const isLimitTarget = targetPosition === 0 || targetPosition === 100;
+
       platformAccessory.onPositionUpdate = (position: number, isStopped: boolean) => {
+        const withinTolerance = Math.abs(position - targetPosition) <= BLINDS_POSITION_TOLERANCE;
+        const pastGrace = Date.now() - moveStartTime > MOVE_GRACE_PERIOD;
+        if (isLimitTarget) {
+          if (position === targetPosition || (isStopped && pastGrace && withinTolerance)) {
+            onReached();
+          } else if (isStopped && pastGrace) {
+            this.platform.logger.warn(
+              `⚠️ "${name}" stopped at ${position}%, target was ${targetPosition}%`,
+            );
+            cleanup();
+            resolve();
+          }
+          return;
+        }
         // Check if we've reached the target (within tolerance)
-        if (Math.abs(position - targetPosition) <= BLINDS_POSITION_TOLERANCE) {
+        if (withinTolerance) {
           onReached();
         } else if (isStopped && Date.now() - moveStartTime > MOVE_GRACE_PERIOD) {
           // Blind stopped before reaching target (obstacle, manual stop, etc.)
@@ -305,7 +326,11 @@ export class BlindsController {
     // the motor can still be decelerating for ~1s afterward — a tilt pulse sent
     // during that window lands on a moving motor and is silently ignored,
     // leaving the slats at the wrong angle (see open→tilted scene regression).
-    await this.sendMoveJalousieCommand(platformAccessory, false);
+    // Not at a mechanical limit: there the Miniserver ends the run itself, and
+    // a stop sent early would freeze the blind just short of the end.
+    if (targetPosition !== 0 && targetPosition !== 100) {
+      await this.sendMoveJalousieCommand(platformAccessory, false);
+    }
 
     const stoppedState = this.platform.Characteristic.PositionState.STOPPED;
     for (let i = 0; i < 20; i++) {
