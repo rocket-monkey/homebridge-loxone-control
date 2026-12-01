@@ -34,6 +34,35 @@ export function toNativeCommand(cmdArray: unknown[]): string {
 }
 
 /**
+ * The blinds accessory derives the slat (tilt) position from the state TEXT
+ * the Loxone web app renders ("…, slats tilted"). The app protocol only
+ * delivers raw values, so rebuild that text with the web app's own rule
+ * (Jalousie `getStateText` / `_getSlatsOrientation`, Miniserver 17.3):
+ * moving → percentage only; fully open → no slat part; otherwise, for real
+ * blinds (animation 0), shadePosition < 0.05 → horizontal, > 0.95 → vertical,
+ * anything between → tilted. Shutters / curtains / awnings have no slats.
+ */
+export function jalousieStateText(
+  s: { up?: number; down?: number; position?: number; shadePosition?: number },
+  animation: number | undefined = 0,
+): string {
+  const pct = Math.ceil(100 * (s.position ?? 0));
+  if (s.up === 1 || s.down === 1) {
+    return `${pct}%`;
+  }
+  if (pct === 0) {
+    return "Open";
+  }
+  const base = pct === 100 ? "Closed" : `${pct}% closed`;
+  if (animation !== 0) {
+    return base;
+  }
+  const shade = s.shadePosition ?? 1;
+  const slats = shade < 0.05 ? "horizontal" : shade > 0.95 ? "vertical" : "tilted";
+  return `${base}, slats ${slats}`;
+}
+
+/**
  * App-protocol connector: speaks the documented Loxone WebSocket/token
  * protocol via `loxone-ts-api` instead of driving the web UI in a headless
  * browser. Selected with `remoteMode: "app"` in the platform config; the web
@@ -58,6 +87,8 @@ export class LoxoneAppConnector {
   private ready = false;
   private lastDataAt = 0;
   private shuttingDown = false;
+  /** uuidAction → (state uuid → latest value); see onEnrichedEvent. */
+  private controlVals = new Map<string, { [uuid: string]: unknown }>();
 
   constructor(private readonly platform: LoxoneControlPlatform) {}
 
@@ -92,6 +123,7 @@ export class LoxoneAppConnector {
       this.buildControlStateMaps();
       await this.client.enableUpdates();
       this.ready = true;
+      setTimeout(() => this.reportIncompleteControls(), 20_000).unref();
       this.platform.logger.info(
         `✅ App connector ready — ${this.client.controls.size} controls, ${this.client.states.size} states`,
       );
@@ -178,19 +210,140 @@ export class LoxoneAppConnector {
       }
     }
 
-    const value = kind === "value" ? ev.value : ev.text;
+    // The accessories read newVals BY POSITION — light / outlet / fan take the
+    // first entry as the main value, the blinds take entries 0/1/2 as
+    // up/down/position. That is the contract the web connector fulfils: it
+    // always delivers the control's COMPLETE state map, numeric states in
+    // structure order (`active, lockedOn` / `up, down, position, …`) followed
+    // by the text states (`jLocked`, `infoText`) as objects. The app protocol
+    // instead pushes ONE state per event, so forwarding that single entry
+    // made any non-zero side state or text state read as "On": a light that
+    // was off showed as on and HomeKit's turn-on was dropped as a no-op
+    // (2026-12-01). So: cache the latest value per state and emit the merged
+    // map in the web connector's order — and only once every state of the
+    // control has reported, because a gap would shift the positions.
+    const cache = this.controlVals.get(uuidAction) ?? {};
+    cache[stateUuid] =
+      kind === "value" ? ev.value : { uuid: stateUuid, text: ev.text };
+    this.controlVals.set(uuidAction, cache);
+
+    const structureOrder = Object.values(stateNameMap);
+    if (structureOrder.some((u) => !(u in cache))) {
+      return;
+    }
+    const newVals: { [uuid: string]: unknown } = {};
+    for (const u of structureOrder) {
+      if (typeof cache[u] === "number") {
+        newVals[u] = cache[u];
+      }
+    }
+    for (const u of [...structureOrder, stateUuid]) {
+      if (u in cache && !(u in newVals)) {
+        newVals[u] = cache[u];
+      }
+    }
+
     const stateContainer: any = {
       control: { searchDescription, type, uuidAction, states: stateNameMap },
-      newVals: { [stateUuid]: value },
+      newVals,
     };
-    if (kind === "text") {
+    if (type === "Jalousie") {
+      const num = (name: string) => {
+        const v = cache[stateNameMap[name]];
+        return typeof v === "number" ? v : undefined;
+      };
+      stateContainer.stateText = jalousieStateText(
+        {
+          up: num("up"),
+          down: num("down"),
+          position: num("position"),
+          shadePosition: num("shadePosition"),
+        },
+        control.structureSection?.details?.animation,
+      );
+    } else if (kind === "text") {
       stateContainer.stateText = ev.text;
     }
 
     try {
       this.platform.onStatusUpdate(stateContainer);
+      if (type === "Jalousie") {
+        this.dispatchCentralBlinds(String(uuidAction));
+      }
     } catch (e) {
       this.platform.logger.debug(`App connector dispatch error: ${e}`);
+    }
+  }
+
+  /**
+   * The web app broadcasts a CentralJalousie's state as an array with one
+   * entry per member cover (`controlUUID`, `autoActive`, …); the central
+   * accessory derives its membership and its Auto switch from that. The app
+   * protocol has no such broadcast, so rebuild it from the members' own
+   * `autoActive` states whenever one of them reports. Emitted only when every
+   * member is known, so the Auto switch never shows a half-built picture.
+   */
+  private dispatchCentralBlinds(memberUuid: string) {
+    if (!this.client) {
+      return;
+    }
+    const all = [...this.client.controls.values()] as any[];
+    for (const central of all) {
+      if (central.type !== "CentralJalousie") {
+        continue;
+      }
+      const members: string[] = (central.structureSection?.details?.controls ?? [])
+        .map((m: any) => String(m.uuid));
+      if (!members.includes(memberUuid)) {
+        continue;
+      }
+      const broadcast: { controlUUID: string; autoActive: boolean }[] = [];
+      for (const uuid of members) {
+        const member = all.find((c) => String(c.uuidAction) === uuid);
+        const autoState = member?.statesByName?.get("autoActive");
+        const vals = this.controlVals.get(uuid);
+        if (!autoState || !vals || !(String(autoState.uuid) in vals)) {
+          return;
+        }
+        broadcast.push({ controlUUID: uuid, autoActive: Boolean(vals[String(autoState.uuid)]) });
+      }
+      const roomName = central.room?.name ?? "unknown";
+      this.platform.onStatusUpdate({
+        control: {
+          searchDescription: `${roomName} • ${central.name ?? "unknown"}`,
+          type: central.type,
+          uuidAction: central.uuidAction,
+          states: {},
+        },
+        newVals: broadcast,
+      });
+    }
+  }
+
+  /** Log controls that never completed their state map (they stay silent). */
+  private reportIncompleteControls() {
+    if (!this.client) {
+      return;
+    }
+    const gaps: string[] = [];
+    for (const c of this.client.controls.values() as Iterable<any>) {
+      const missing: string[] = [];
+      for (const [name, st] of (c.statesByName ?? new Map()) as Map<string, any>) {
+        if (!(String(st.uuid) in (this.controlVals.get(String(c.uuidAction)) ?? {}))) {
+          missing.push(name);
+        }
+      }
+      if (missing.length > 0) {
+        gaps.push(`${c.name} (${c.type}): ${missing.join(",")}`);
+      }
+    }
+    if (gaps.length > 0) {
+      this.platform.logger.warn(
+        `🔌 App connector: ${gaps.length} control(s) have states that never reported, ` +
+        `so no update is dispatched for them — ${gaps.join(" | ")}`,
+      );
+    } else {
+      this.platform.logger.info("🔌 App connector: every control reported its complete state map");
     }
   }
 
